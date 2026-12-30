@@ -1,0 +1,271 @@
+/// lsx: list the regular files in one directory, grouped by extension.
+///
+/// Names, paths and argv are handled as raw bytes throughout (spec §8): argv comes from
+/// `std.os.args_bytes`, names from a `std.os.DirCursor`, and nothing is decoded as UTF-8.
+namespace lsx
+
+/// What `parse_args` decided: list a directory, or exit now with a status.
+priv enum Action {
+    Run { path: std.bytes.Bytes, show_hidden: bool }
+    Exit(u8)
+}
+
+/// The usage text of spec §2.1, with `prog` as invoked.
+priv fn usage(prog: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("Usage: ")
+    out.push_bytes(prog)
+    out.push_str(" [-a|--all] [-h|--help] [--] [path]\n")
+    out.push_str("  -a, --all   Include hidden files (those starting with '.')\n")
+    out.push_str("  -h, --help  Show this help message\n")
+    out.push_str("  --          Treat the following argument as a path, even if it starts with '-'\n")
+    out.push_str("  path        Directory to inspect (default: current directory)\n")
+}
+
+/// Whether `a` is exactly the bytes of `s`.
+priv fn is(a: [u8], s: str) -> bool {
+    std.bytes.cmp(a, s) is .Equal
+}
+
+/// Writes raw bytes to stderr, ignoring failures: there is nowhere left to report them.
+priv fn eprint(msg: [u8]) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(msg)
+}
+
+/// Writes `<prefix><path>: <strerror>\n` to stderr.
+priv fn report(prefix: str, path: [u8], e: std.os.Errno) needs { std.sys.Stdio } {
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(prefix)
+    msg.push_bytes(path)
+    msg.push_str(": ")
+    msg.push_str(e.message())
+    msg.push_byte('\n')
+    eprint(msg)
+}
+
+/// Writes `text` to stdout and returns the exit status: 1 when the write fails, quietly when
+/// the reader has closed the pipe (spec §10).
+priv fn emit(text: [u8]) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .BrokenPipe) {
+                let msg = std.bytes.Bytes.new()
+                msg.push_str("Error writing output: ")
+                msg.push_str(kind.message())
+                msg.push_byte('\n')
+                eprint(msg)
+            }
+            1
+        }
+    }
+}
+
+/// Parses argv per spec §2. Help and usage errors are reported here and yield `.Exit`.
+priv fn parse_args(prog: [u8], args: Vec<std.bytes.Bytes>) -> Action needs { std.sys.Stdio } {
+    let path = std.bytes.Bytes.new()
+    path.push_byte('.')
+    let show_hidden = false
+    let path_set = false
+    let options_done = false
+    for arg in args {
+        let a = arg.view_of()
+        if !options_done {
+            if is(a, "--") {
+                options_done = true
+                continue
+            }
+            if is(a, "-a") || is(a, "--all") {
+                show_hidden = true
+                continue
+            }
+            if is(a, "-h") || is(a, "--help") {
+                let text = std.bytes.Bytes.new()
+                usage(prog, mut text)
+                return .Exit(emit(text))
+            }
+            if a.len() > 0 && a[0] == '-' {
+                let text = std.bytes.Bytes.new()
+                text.push_str("Unknown option: ")
+                text.push_bytes(a)
+                text.push_byte('\n')
+                usage(prog, mut text)
+                eprint(text)
+                return .Exit(2)
+            }
+        }
+        if path_set {
+            let text = std.bytes.Bytes.new()
+            text.push_str("Unexpected argument: ")
+            text.push_bytes(a)
+            text.push_byte('\n')
+            eprint(text)
+            return .Exit(2)
+        }
+        path.clear()
+        path.push_bytes(a)
+        path_set = true
+    }
+    .Run { path, show_hidden }
+}
+
+/// Where the extension key of `name` starts (spec §5): at its last '.', or at `name.len()`
+/// (an empty key) when there is no '.' or the only candidate is a leading dot.
+/// (`OsPath.extension` differs: it drops the dot and gives `foo.` no extension.)
+priv fn ext_start(name: [u8]) -> u64 {
+    loop (i: u64 = name.len()) {
+        if i <= 1 { break name.len() }
+        if name[i - 1] == '.' { break i - 1 }
+        continue(i - 1)
+    }
+}
+
+/// Groups by extension key, then names within a group, both bytewise (spec §6).
+priv fn order(a: [u8], b: [u8]) -> Ordering {
+    let by_ext = std.bytes.cmp(a[ext_start(a)..], b[ext_start(b)..])
+    if by_ext is .Equal { std.bytes.cmp(a, b) } else { by_ext }
+}
+
+/// Whether `path` names a regular file, following symlinks (spec §4.3, §9.4). Any stat
+/// failure is a silent skip.
+priv fn is_regular(path: [u8]) -> bool needs { std.os.Libc } {
+    match try std.os.stat_bytes(path) {
+        .Ok(st) => (std.sys.stat_mode(st) & 0xF000) == 0x8000,
+        .Err(_) => false,
+    }
+}
+
+/// The names of the regular files to list, per spec §3–§4, or the exit status of a fatal
+/// error already reported to stderr.
+priv fn scan(path: [u8], show_hidden: bool) -> Result<Vec<std.bytes.Bytes>, u8> needs { std.os.Libc, std.sys.Stdio } {
+    match try std.os.stat_bytes(path) {
+        .Err(e) => {
+            report("Error: cannot access path: ", path, e)
+            return .Err(1)
+        }
+        .Ok(st) => {
+            if (std.sys.stat_mode(st) & 0xF000) != 0x4000 {
+                let msg = std.bytes.Bytes.new()
+                msg.push_str("Error: not a directory: ")
+                msg.push_bytes(path)
+                msg.push_byte('\n')
+                eprint(msg)
+                return .Err(1)
+            }
+        }
+    }
+
+    let dir = match try std.os.DirFd.open_dir_bytes(path) {
+        .Ok(d) => d,
+        .Err(e) => {
+            report("Error opening directory: ", path, e)
+            return .Err(1)
+        }
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+
+    let files: Vec<std.bytes.Bytes> = []
+    let cur = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let next = match try std.os.DirCursor.next(mut cur, dir, mut buf, 32768) {
+            .Ok(n) => n,
+            .Err(e) => {
+                report("Error reading directory: ", path, e)
+                return .Err(1)
+            }
+        }
+        let .Some(ent) = next else { break }
+        let name = buf.view_of()[ent.name_off..ent.name_off + ent.name_len]
+        if is(name, ".") || is(name, "..") { continue }
+        if !show_hidden && name[0] == '.' { continue }
+        // A literal join, as spec §9.3 allows.
+        let full = std.bytes.Bytes.new()
+        full.push_bytes(path)
+        full.push_byte('/')
+        full.push_bytes(name)
+        if is_regular(full) {
+            let owned = std.bytes.Bytes.new()
+            owned.push_bytes(name)
+            files.push(owned)
+        }
+    }
+    files.sort_by { a, b => order(a, b) }
+    .Ok(files)
+}
+
+/// The listing of spec §7: a header per extension group, a line per name, and a blank line
+/// after every group.
+priv fn render(files: Vec<std.bytes.Bytes>, mut out: std.bytes.Bytes) {
+    for i in 0..files.len() {
+        let name = files[i].view_of()
+        let ext = name[ext_start(name)..]
+        let new_group = if i == 0 {
+            true
+        } else {
+            let prev = files[i - 1].view_of()
+            !(std.bytes.cmp(prev[ext_start(prev)..], ext) is .Equal)
+        }
+        if new_group {
+            if i > 0 { out.push_byte('\n') }
+            if ext.len() == 0 { out.push_str("No Extension") } else { out.push_bytes(ext[1..]) }
+            out.push_str(":\n")
+        }
+        out.push_str("- ")
+        out.push_bytes(name)
+        out.push_byte('\n')
+    }
+    if files.len() > 0 { out.push_byte('\n') }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let prog = std.os.argv0_bytes() ?? std.bytes.Bytes.new()
+    if prog.len() == 0 { prog.push_str("lsx") }
+    let action = parse_args(prog, std.os.args_bytes())
+    let .Run { path, show_hidden } = action else {
+        let .Exit(code) = action else { return 1 }
+        return code
+    }
+    match scan(path, show_hidden) {
+        .Err(code) => code,
+        .Ok(files) => {
+            let out = std.bytes.Bytes.new()
+            render(files, mut out)
+            emit(out)
+        }
+    }
+}
+
+test "extension keys follow spec §5" {
+    assert ext_start(b"notes") == 5
+    assert ext_start(b".bashrc") == 7
+    assert ext_start(b"a.txt") == 1
+    assert ext_start(b"archive.tar.gz") == 11
+    assert ext_start(b".hidden.md") == 7
+    assert ext_start(b"..foo") == 1
+    assert ext_start(b"foo.") == 3
+    assert ext_start(b"x..") == 2
+    assert ext_start(b"...") == 2
+    assert ext_start(b"A.JPG") == 1
+    assert ext_start(b"") == 0
+}
+
+test "groups sort by key, then names bytewise" {
+    assert order(b"notes", b"a.txt") is .Less
+    assert order(b"foo.", b"a.gz") is .Less
+    assert order(b"B.txt", b"a.txt") is .Less
+    assert order(b"x.JPG", b"a.jpg") is .Less
+}
+
+test "renders a blank line after every group" {
+    let files: Vec<std.bytes.Bytes> = []
+    for n in ["notes", "a.txt", "b.txt"] {
+        let b = std.bytes.Bytes.new()
+        b.push_str(n)
+        files.push(b)
+    }
+    let out = std.bytes.Bytes.new()
+    render(files, mut out)
+    assert out.to_str()? == "No Extension:\n- notes\n\ntxt:\n- a.txt\n- b.txt\n\n"
+}

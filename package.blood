@@ -1,0 +1,7 @@
+Package {
+    name: "lsx"
+    version: "0.1.0"
+    entry: "lsx.main"
+    // std.os.Libc (raw-byte stat, directory reads) is raw C access.
+    ffi: Ffi {}
+}
